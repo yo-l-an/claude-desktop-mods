@@ -44,20 +44,41 @@ const itemsAt = (windows: readonly UsageWindow[], at: number, words: Words, dens
     }
   })
 
-const widthOf = (items: readonly Item[]): number =>
-  items.reduce(
-    (sum, item, index) =>
-      sum +
-      (index > 0 ? BETWEEN_CELLS : 0) +
-      RING_CELLS +
-      (item.isLabelShown ? item.label.length + GAP_CELLS : 0) +
-      `${item.percent}%`.length +
-      GAP_CELLS +
-      item.detail.length,
-    0,
-  )
+// The cells a line takes. `textScale` is how wide a character draws against a
+// cell: 1 on the terminal, less on the desktop, whose small proportional text is
+// narrower than the cells `bodyColumns` counts.
+const widthOf = (items: readonly Item[], textScale: number): number =>
+  items.reduce((sum, item, index) => {
+    const text = (item.isLabelShown ? item.label.length : 0) + `${item.percent}%`.length + item.detail.length
+    const gaps = (item.isLabelShown ? GAP_CELLS : 0) + GAP_CELLS
 
-// The widest density that fits on one line; the barest one when none does.
-export const layout = (windows: readonly UsageWindow[], at: number, words: Words, columns: number): Item[] =>
-  DENSITIES.map(density => itemsAt(windows, at, words, density)).find(items => widthOf(items) <= columns) ??
-  itemsAt(windows, at, words, 'bare')
+    return sum + (index > 0 ? BETWEEN_CELLS : 0) + RING_CELLS + gaps + text * textScale
+  }, 0)
+
+// The context on the right: its ring and percent, apart from the limits by at least a gap.
+const contextCells = (percent: number, textScale: number): number =>
+  BETWEEN_CELLS + RING_CELLS + `${percent}%`.length * textScale
+
+export type Layout = { items: Item[]; isContextShown: boolean }
+export type LayoutOptions = { contextPercent?: number; textScale?: number }
+
+// The widest density that fits on one line beside the context. The limits matter
+// more: the context goes only once even the barest limits would not fit beside it.
+export const layout = (
+  windows: readonly UsageWindow[],
+  at: number,
+  words: Words,
+  columns: number,
+  { contextPercent, textScale = 1 }: LayoutOptions = {},
+): Layout => {
+  const densities = DENSITIES.map(density => itemsAt(windows, at, words, density))
+  const besideContext =
+    contextPercent === undefined
+      ? undefined
+      : densities.find(items => widthOf(items, textScale) + contextCells(contextPercent, textScale) <= columns)
+  if (besideContext) return { items: besideContext, isContextShown: true }
+
+  const alone = densities.find(items => widthOf(items, textScale) <= columns) ?? itemsAt(windows, at, words, 'bare')
+
+  return { items: alone, isContextShown: false }
+}

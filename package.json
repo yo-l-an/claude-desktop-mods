@@ -9,7 +9,7 @@
     "check": "npm run validate && npm run typecheck && npm test"
   },
   "devDependencies": {
-    "@anthropic-ai/claude-code": "2.1.321",
+    "@anthropic-ai/claude-code": "2.1.341",
     "typescript": "^5.9.3"
   }
 }

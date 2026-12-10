@@ -1,5 +1,5 @@
 import type { Sample, UsageWindow, WindowHistory, WindowKind, WindowReadings } from '../types'
-import { WINDOW_MS } from './history'
+import { SAME_RESET_MS, WINDOW_MS, startOf } from './history'
 
 // Too early in a window the rate says nothing yet.
 const MIN_ELAPSED_SHARE = 0.05
@@ -31,7 +31,7 @@ export type Projection = {
 
 // The usage at `at`, read straight between the two readings around it, and
 // flat after the last.
-const valueAt = (path: Sample[], at: number): number => {
+export const valueAt = (path: Sample[], at: number): number => {
   const after = path.findIndex(sample => sample.at >= at)
   if (after === -1) return path.at(-1)?.percent ?? 0
   if (after === 0) return path[0]!.percent
@@ -42,14 +42,18 @@ const valueAt = (path: Sample[], at: number): number => {
   return before.percent + ((next.percent - before.percent) * (at - before.at)) / (next.at - before.at)
 }
 
-// The last window's readings from its start, shifted so its start is `start`.
-const ghostOf = (previous: WindowReadings | undefined, kind: WindowKind, start: number): Sample[] | undefined => {
-  if (previous === undefined || previous.samples.length === 0) return undefined
+// The last window's readings from its start, shifted so its start is `start`,
+// and held at its last reading until it ended, at its reset or a full reset.
+const ghostOf = (previous: WindowReadings | undefined, kind: WindowKind, start: number, end: number): Sample[] | undefined => {
+  const last = previous?.samples.at(-1)
+  if (previous === undefined || last === undefined) return undefined
 
-  const shift = start - (previous.resetsAt - WINDOW_MS[kind])
-  const samples = previous.samples.map(sample => ({ at: sample.at + shift, percent: sample.percent }))
+  const shift = start - startOf(kind, previous)
+  const samples = previous.samples.map(sample => ({ at: sample.at + shift, percent: sample.percent })).filter(sample => sample.at > start)
+  const endedAt = Math.min(end, (previous.endsAt ?? previous.resetsAt) + shift)
+  const held = endedAt > (samples.at(-1)?.at ?? start) ? [{ at: endedAt, percent: last.percent }] : []
 
-  return [{ at: start, percent: 0 }, ...samples.filter(sample => sample.at > start)]
+  return [{ at: start, percent: 0 }, ...samples.filter(sample => sample.at <= end), ...held]
 }
 
 // Percent per millisecond, the paces blended.
@@ -78,14 +82,17 @@ const outcomeOf = (kind: WindowKind, path: Sample[], ghost: Sample[] | undefined
   return hitsAt < end ? { kind: 'hits', at: hitsAt } : { kind: 'lasts', percent: Math.round(percent + rate * (end - now)) }
 }
 
-export const project = (window: UsageWindow, history: WindowHistory | undefined, now: number): Projection | undefined => {
+// `now` is when the window was read: the usage line ends there. A history is
+// used only where it is of this window, as another source's or a stale one is not.
+export const project = (window: UsageWindow, stored: WindowHistory | undefined, now: number): Projection | undefined => {
   if (window.resetsAt === undefined) return undefined
 
   const end = Date.parse(window.resetsAt)
-  const start = end - WINDOW_MS[window.kind]
+  const history = stored && Math.abs(stored.resetsAt - end) <= SAME_RESET_MS ? stored : undefined
+  const start = history ? startOf(window.kind, { ...history, resetsAt: end }) : end - WINDOW_MS[window.kind]
   const samples = (history?.samples ?? []).filter(sample => sample.at > start && sample.at < now)
   const path = [{ at: start, percent: 0 }, ...samples, { at: now, percent: window.percentUsed }]
-  const ghost = ghostOf(history?.previous, window.kind, start)
+  const ghost = ghostOf(history?.previous, window.kind, start, end)
 
   return {
     start,

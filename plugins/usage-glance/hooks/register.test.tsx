@@ -1,10 +1,15 @@
-import type { On } from 'claude-code'
+import type { On, SessionContextUsage } from 'claude-code'
 import { expect, mock, test } from 'claude-code/testing'
 import type { Engine } from 'claude-code/testing'
 
 import type { PlanUsage } from '../types'
 import { formatOutcome, formatRemaining, formatResetAt } from './format'
+import { packed, wrapped } from './card'
+import { barSegments, contextFrom, formatTokens, legendParts } from './context'
 import { historyFrom, record } from './history'
+import { contextLines, contextView, terminalCardCells, usageLines } from './popovers'
+import { sparkRuns } from './spark'
+import { planFrom, sharedPlan } from './usage'
 import { project } from './projection'
 import { layout } from './layout'
 import { levelOf } from './tokens'
@@ -78,6 +83,7 @@ test("the desktop app's usage card gives the session and all-models week", async
       { kind: 'week', percentUsed: 53, resetsAt: WEEK_RESET },
     ],
     fetchedAt: NOW,
+    source: 'card',
   })
 })
 
@@ -216,13 +222,15 @@ test('the history keeps a reading per window and starts over at a new reset', ()
   const first = record({}, sessionAt(10), NOW, 'card')
   const later = record(first, sessionAt(20), NOW + 10 * 60_000, 'card')
   const close = record(later, sessionAt(21), NOW + 10 * 60_000 + 5_000, 'card')
-  const renewed = record(close, [{ kind: 'session', percentUsed: 1, resetsAt: '2026-11-14T18:26:00.000Z' }], NOW + 2 * HOUR, 'card')
+  const closer = record(close, sessionAt(22), NOW + 10 * 60_000 + 10_000, 'card')
+  const renewed = record(closer, [{ kind: 'session', percentUsed: 1, resetsAt: '2026-11-14T18:26:00.000Z' }], NOW + 2 * HOUR, 'card')
 
-  // Assert
+  // Assert: of readings close together, the latest stays and the one between goes.
   expect(later.session?.samples.map(sample => sample.percent)).toEqual([10, 20])
-  expect(close.session?.samples.map(sample => sample.percent)).toEqual([10, 21])
+  expect(close.session?.samples.map(sample => sample.percent)).toEqual([10, 20, 21])
+  expect(closer.session?.samples.map(sample => sample.percent)).toEqual([10, 20, 22])
   expect(renewed.session?.samples.map(sample => sample.percent)).toEqual([1])
-  expect(renewed.session?.previous?.samples.map(sample => sample.percent)).toEqual([10, 21])
+  expect(renewed.session?.previous?.samples.map(sample => sample.percent)).toEqual([10, 20, 22])
 })
 
 test('only the window that ended last is kept as the previous', () => {
@@ -244,6 +252,52 @@ test('a stored history of the wrong shape is dropped', () => {
   })
   // Kept before readings had a source, it may mix the card's and the engine's limits.
   expect(historyFrom({ week: { resetsAt: 1, samples: [{ at: 1, percent: 2 }] } })).toEqual({})
+})
+
+test('a reading still of the window that ended is left out, so the next window keeps the right previous', () => {
+  // Arrange: the session ends at 13:26; a reading at 14:00 still reports it.
+  const first = record({}, sessionAt(40), NOW, 'card')
+
+  // Act
+  const stale = record(first, sessionAt(40), Date.parse(SESSION_RESET) + 34 * 60_000, 'card')
+  const next = record(stale, [{ kind: 'session', percentUsed: 3, resetsAt: '2026-11-14T19:00:00.000Z' }], Date.parse(SESSION_RESET) + HOUR, 'card')
+
+  // Assert
+  expect(stale).toEqual(first)
+  expect(next.session?.previous?.samples.map(sample => sample.percent)).toEqual([40])
+})
+
+test('a full reset mid-window starts a new window where usage fell', () => {
+  // Arrange: the week at 60%, then emptied, its reset moved.
+  const week = (percent: number, resetsAt: string) => [{ kind: 'week' as const, percentUsed: percent, resetsAt }]
+  const first = record({}, week(60, WEEK_RESET), NOW, 'card')
+
+  // Act
+  const reset = record(first, week(1, '2026-11-21T10:00:00.000Z'), NOW + 3 * HOUR, 'card')
+
+  // Assert: it began after the last reading before the fall, the old week ended at the fall.
+  expect(reset.week?.startsAt).toBe(NOW)
+  expect(reset.week?.previous).toMatchObject({ endsAt: NOW + 3 * HOUR, samples: [{ at: NOW, percent: 60 }] })
+})
+
+test('readings from several instances, written in any order, are kept in time order', () => {
+  // Act: the later reading is written first.
+  const later = record({}, sessionAt(30), NOW + 20 * 60_000, 'card')
+  const both = record(later, sessionAt(20), NOW, 'card')
+
+  // Assert
+  expect(both.session?.samples.map(sample => sample.percent)).toEqual([20, 30])
+})
+
+test('an instance without the card shows the card reading another instance took moments ago', () => {
+  // Arrange
+  const fromCard = { windows: sessionAt(40), fetchedAt: NOW, source: 'card' as const }
+  const fromEngine = { windows: sessionAt(2), fetchedAt: NOW + 5 * 60_000, source: 'engine' as const }
+
+  // Act + Assert
+  expect(sharedPlan(fromEngine, fromCard)).toBe(fromCard)
+  expect(sharedPlan({ ...fromEngine, fetchedAt: NOW + HOUR }, fromCard)).toEqual({ ...fromEngine, fetchedAt: NOW + HOUR })
+  expect(planFrom({ windows: [{ kind: 'nope' }], fetchedAt: NOW })).toEqual({ windows: [], fetchedAt: NOW })
 })
 
 test('a reset time that drifts within a window is not a new window', () => {
@@ -356,6 +410,26 @@ test('a last session that stopped here lowers the projection', () => {
   expect(projection?.outcome).toEqual({ kind: 'lasts', percent: 68 })
 })
 
+test('a history of another window is not drawn into this one', () => {
+  // Arrange: readings of a session that reset at 08:00.
+  const other = { resetsAt: Date.parse('2026-11-14T08:00:00.000Z'), source: 'card' as const, samples: [{ at: SESSION_START + HOUR, percent: 90 }] }
+
+  // Act
+  const projection = project(sessionWindow(40), other, SESSION_START + 2.5 * HOUR)
+
+  // Assert
+  expect(projection?.path.map(sample => sample.percent)).toEqual([0, 40])
+  expect(projection?.previous).toBeUndefined()
+})
+
+test("the last session's ghost holds its last reading until it ended", () => {
+  // Act: its last reading was 2.5 hours in.
+  const projection = project(sessionWindow(40), withPrevious([[1, 20], [2.5, 50]]), SESSION_START + 2.5 * HOUR)
+
+  // Assert
+  expect(projection?.previous?.at(-1)).toEqual({ at: Date.parse(SESSION_RESET), percent: 50 })
+})
+
 test('too early in a window, or at the limit, there is no pace to carry on', () => {
   expect(project(sessionWindow(5), undefined, SESSION_START + 5 * 60_000)?.outcome).toEqual({ kind: 'early' })
   expect(project(sessionWindow(100), undefined, SESSION_START + HOUR)?.outcome).toEqual({ kind: 'reached' })
@@ -387,7 +461,7 @@ const WINDOWS = [
 
 test('with room, the band shows labels and the whole reset', () => {
   // Act
-  const [session, week] = layout(WINDOWS, NOW, EN, 120)
+  const [session, week] = layout(WINDOWS, NOW, EN, 120).items
 
   // Assert
   expect(session?.isLabelShown).toBe(true)
@@ -397,7 +471,7 @@ test('with room, the band shows labels and the whole reset', () => {
 
 test('short of room, the band keeps only the countdown', () => {
   // Act
-  const [session, week] = layout(WINDOWS, NOW, EN, 45)
+  const [session, week] = layout(WINDOWS, NOW, EN, 45).items
 
   // Assert
   expect(session?.isLabelShown).toBe(true)
@@ -408,16 +482,49 @@ test('short of room, the band keeps only the countdown', () => {
 
 test('narrower still, the labels go too', () => {
   // Act
-  const items = layout(WINDOWS, NOW, EN, 30)
+  const { items } = layout(WINDOWS, NOW, EN, 30)
 
   // Assert
   expect(items.map(item => item.isLabelShown)).toEqual([false, false])
   expect(items.map(item => item.detail)).toEqual(['1h26', '5d 16h'])
 })
 
+test('the context keeps its place while the limits drop detail around it', () => {
+  // Act: the whole line takes 61 cells, the context 9 more.
+  const wide = layout(WINDOWS, NOW, EN, 70, { contextPercent: 45 })
+  const short = layout(WINDOWS, NOW, EN, 65, { contextPercent: 45 })
+
+  // Assert
+  expect(wide.isContextShown).toBe(true)
+  expect(wide.items[0]?.detail).toBe(`${clock(SESSION_RESET)} (1h26)`)
+  expect(short.isContextShown).toBe(true)
+  expect(short.items[0]?.detail).toBe('1h26')
+})
+
+test('at the narrowest, the context goes before the limits do', () => {
+  // Act: the barest limits take 27 cells.
+  const room = layout(WINDOWS, NOW, EN, 36, { contextPercent: 45 })
+  const none = layout(WINDOWS, NOW, EN, 30, { contextPercent: 45 })
+
+  // Assert
+  expect(room.isContextShown).toBe(true)
+  expect(none.isContextShown).toBe(false)
+  expect(none.items.map(item => item.detail)).toEqual(['1h26', '5d 16h'])
+})
+
+test("the desktop's narrower text keeps the whole line at widths the terminal cannot", () => {
+  // Act: 61 cells on the terminal.
+  const terminal = layout(WINDOWS, NOW, EN, 55)
+  const desktop = layout(WINDOWS, NOW, EN, 55, { textScale: 0.8 })
+
+  // Assert
+  expect(terminal.items[0]?.isLabelShown && terminal.items[0]?.detail).toBe('1h26')
+  expect(desktop.items[0]?.detail).toBe(`${clock(SESSION_RESET)} (1h26)`)
+})
+
 test('a session that has not started has no reset', () => {
   // Act
-  const [session] = layout([{ kind: 'session', percentUsed: 0 }], NOW, EN, 120)
+  const [session] = layout([{ kind: 'session', percentUsed: 0 }], NOW, EN, 120).items
 
   // Assert
   expect(session?.detail).toBe('not started')
@@ -448,4 +555,211 @@ test('levels follow the app: yellow from 75%, red from 90%', () => {
   expect(levelOf(75)).toBe('warn')
   expect(levelOf(89)).toBe('warn')
   expect(levelOf(90)).toBe('danger')
+})
+
+// Context
+
+const category = (id: string, tokens: number, kind: string, color = 'promptBorder') => ({
+  id,
+  name: id,
+  tokens,
+  color,
+  isDeferred: kind === 'deferred',
+  kind,
+})
+
+// What the engine answers for a window of 200k, 90k of it in use, compacting at 167k.
+const engineContext = (isAutoCompactEnabled = true) =>
+  ({
+    // The status line measures against the model's whole window.
+    tokens: 88_000,
+    window: 1_000_000,
+    percent: 9,
+    breakdown: {
+      categories: [
+        category('system_prompt', 4_000, 'used', 'promptBorder'),
+        category('system_tools', 16_000, 'used', 'inactive'),
+        category('mcp_tools_deferred', 30_000, 'deferred'),
+        category('skills', 0, 'used'),
+        category('messages', 70_000, 'used', 'permission'),
+        category('free_space', 77_000, 'free', 'inactive'),
+        category('autocompact_buffer', 33_000, 'buffer', 'inactive'),
+      ],
+      totalTokens: 90_000,
+      maxTokens: 200_000,
+      rawMaxTokens: 200_000,
+      autocompactSource: 'model-default',
+      percentage: 45,
+      gridRows: [],
+      model: 'claude-opus-5-5',
+      modelLabel: 'Opus 5.5',
+      memoryFiles: [],
+      mcpTools: [],
+      agents: [],
+      autoCompactThreshold: 167_000,
+      isAutoCompactEnabled,
+      apiUsage: null,
+    },
+  }) as unknown as SessionContextUsage
+
+test("the engine's context reading keeps the parts in the window and where it compacts", () => {
+  // Act
+  const reading = contextFrom(engineContext())
+
+  // Assert: the breakdown's figures, against the compaction window; deferred
+  // schemas and empty rows are not in the window.
+  expect(reading.parts.map(part => part.id)).toEqual(['system_prompt', 'system_tools', 'messages', 'free_space', 'autocompact_buffer'])
+  expect(reading).toMatchObject({ tokens: 90_000, window: 200_000, percent: 45, autoCompactAt: 167_000, model: 'Opus 5.5' })
+  expect(contextFrom(engineContext(false)).autoCompactAt).toBeUndefined()
+})
+
+test('before its first response a session has the estimate alone', () => {
+  // Act
+  const reading = contextFrom({ window: 1_000_000 } as SessionContextUsage)
+
+  // Assert
+  expect(reading).toEqual({ window: 1_000_000, parts: [] })
+})
+
+test('the bar shares its cells among the parts, used first, then free, then the reserve', () => {
+  // Arrange
+  const { parts } = contextFrom(engineContext())
+
+  // Act
+  const segments = barSegments(parts, 30)
+
+  // Assert
+  expect(segments.reduce((sum, segment) => sum + segment.cells, 0)).toBe(30)
+  expect(segments.map(segment => segment.part.kind)).toEqual(['used', 'used', 'used', 'free', 'buffer'])
+})
+
+test('the legend names the heaviest parts and sums the rest', () => {
+  // Arrange
+  const parts = ['a', 'b', 'c', 'd', 'e', 'f'].map((id, i) => ({ id, name: id, tokens: (i + 1) * 1_000, color: 'text', kind: 'used' as const }))
+
+  // Act
+  const legend = legendParts(parts, EN)
+
+  // Assert: f, e, d, then a, b and c as one.
+  expect(legend.map(part => part.name)).toEqual(['f', 'e', 'd', 'Other'])
+  expect(legend.at(-1)?.tokens).toBe(6_000)
+})
+
+test('the context popover says how much is used, where it compacts, and its heaviest parts', () => {
+  // Act
+  const view = contextView(contextFrom(engineContext()), EN)
+  const lines = contextLines(view, 42).map(line => line.map(span => span.text).join(''))
+
+  // Assert
+  expect(view).toMatchObject({ model: 'Opus 5.5', used: '90k', of: '/ 200k · 45%', compact: 'Autocompact at 167k · 77k left' })
+  expect(view.rows.map(row => row.name)).toEqual(['Messages', 'System tools', 'System prompt'])
+  expect(view.bar.map(row => row.kind)).toEqual(['used', 'used', 'used', 'free', 'buffer'])
+  expect(lines.every(line => line.length <= 42)).toBe(true)
+  expect(lines.at(-3)).toMatch(/^■ Messages +70k$/)
+  expect(formatTokens(1_250_000)).toBe('1.3M')
+})
+
+// Terminal
+
+test("the terminal's cards fit the width the terminal has, each line at most that wide", () => {
+  // Arrange: a terminal of 30 columns.
+  const cells = terminalCardCells(30)
+  const item = layout(WINDOWS, NOW, FR, 120).items[0]!
+  const projection = project(sessionWindow(40), undefined, SESSION_START + 2.5 * HOUR)
+  const widths = (lines: { text: string }[][]) => lines.map(line => line.map(span => span.text).join('').length)
+
+  // Act
+  const usage = widths(usageLines(item, projection, FR, cells))
+  const context = widths(contextLines(contextView(contextFrom(engineContext()), FR), cells))
+
+  // Assert
+  expect(cells).toBe(26)
+  expect(terminalCardCells(200)).toBe(42)
+  expect(Math.max(...usage, ...context)).toBeLessThanOrEqual(cells)
+})
+
+test("the terminal's graph is a row of blocks: the usage so far, then the projection", () => {
+  // Arrange: 60% used 2.5 hours in, so the limit is hit before the reset.
+  const projection = project(sessionWindow(60), undefined, SESSION_START + 2.5 * HOUR)!
+
+  // Act
+  const runs = sparkRuns(projection, 20)
+
+  // Assert
+  expect(runs.map(run => run.text).join('')).toHaveLength(20)
+  expect(runs.filter(run => !run.isProjected).map(run => run.text).join('')).toHaveLength(10)
+  expect(runs.at(-1)).toMatchObject({ level: 'danger', isProjected: true })
+  expect(runs.at(-1)?.text.endsWith('█')).toBe(true)
+})
+
+test("the terminal's cards wrap at spaces and set entries side by side", () => {
+  expect(wrapped('Limit hit around 21:43, 1d 0h before reset.', 20)).toEqual(['Limit hit around', '21:43, 1d 0h before', 'reset.'])
+  expect(packed([[{ text: 'aaaa' }], [{ text: 'bbbb' }], [{ text: 'cccc' }]], 10, 2).map(line => line.length)).toEqual([3, 1])
+})
+
+for (const surface of ['desktop', 'terminal'] as const) {
+  test(`on the ${surface}, the band shows the context the engine reports on its right`, { timeoutMs: 20_000 }, async ($, on) => {
+    // Arrange
+    mock.store(on)
+    const clock = mock.clock(on, { now: NOW })
+    on('mcp.call', () => card('ok', [{ label: '5-hour limit', percentUsed: 60, resetsAt: SESSION_RESET }]))
+    on('session.usage', () => ({ value: { ...engineReading.value, context: engineContext() } }))
+    const ui = await $.ui.mount({
+      plugin: 'usage-glance',
+      component: 'AbovePrompt',
+      surface,
+      props: {
+        hasSurvey: false,
+        isCollapsed: false,
+        isWorking: false,
+        maxRows: 10,
+        bodyColumns: 120,
+        scroll: { offset: 0, bodyRows: 10 },
+        view: {},
+      },
+    })
+
+    // Act
+    await clock.advance(0)
+
+    // Assert
+    expect((await ui.find({ type: 'Text', text: /^45%$/ }))?.text).toBe('45%')
+    if (surface === 'desktop') expect(await ui.find({ type: 'Text', text: /Autocompact at 167k/ })).toBeDefined()
+    await ui.unmount()
+  })
+}
+
+test('on the terminal, a click on a limit opens its details above the line, and a second puts them away', { timeoutMs: 20_000 }, async ($, on) => {
+  // Arrange
+  mock.store(on)
+  const clock = mock.clock(on, { now: NOW })
+  on('mcp.call', () => card('ok', [{ label: '5-hour limit', percentUsed: 60, resetsAt: SESSION_RESET }]))
+  on('session.usage', () => ({ value: { ...engineReading.value, context: engineContext() } }))
+  const ui = await $.ui.mount({
+    plugin: 'usage-glance',
+    component: 'AbovePrompt',
+    surface: 'terminal',
+    props: {
+      hasSurvey: false,
+      isCollapsed: false,
+      isWorking: false,
+      maxRows: 20,
+      bodyColumns: 120,
+      scroll: { offset: 0, bodyRows: 20 },
+      view: {},
+    },
+  })
+  await clock.advance(0)
+  const compactLine = { type: 'Text', text: /Autocompact at 167k/ } as const
+
+  // Act + Assert
+  expect(await ui.find(compactLine)).toBeUndefined()
+  await ui.press({ key: 'context' })
+  expect(await ui.find(compactLine)).toBeDefined()
+  await ui.press({ key: 'session' })
+  expect(await ui.find(compactLine)).toBeUndefined()
+  expect(await ui.find({ type: 'Text', text: /Usage/ })).toBeDefined()
+  await ui.press({ key: 'session' })
+  expect(await ui.find({ type: 'Text', text: /Usage/ })).toBeUndefined()
+  await ui.unmount()
 })

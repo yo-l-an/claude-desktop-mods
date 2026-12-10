@@ -124,7 +124,9 @@ export const graphSvg = (projection: Projection, previousLabel: string): string 
     ? `${gradient}<line ${ends} stroke="${stroke}" stroke-width="1.5" stroke-dasharray="3 3" stroke-linecap="round" opacity="0.8"/>` +
       `<circle cx="${x(target.at)}" cy="${y(target.percent)}" r="2.5" fill="${targetColor}"/>`
     : ''
-  const current = `<g class="current">${usedLine}${projected}</g>`
+  // A thin, faint drop from where the usage stands to the floor: where the window is now.
+  const position = `<line x1="${x(now)}" y1="${y(percent)}" x2="${x(now)}" y2="${PLOT_HEIGHT - PAD}" stroke="${TRACK.color}" stroke-opacity="${TRACK.opacity}" stroke-width="0.75"/>`
+  const current = `<g class="current">${position}${usedLine}${projected}</g>`
   if (previous === undefined) return svgOf(`${limit}${reset}${current}`)
 
   // The whole drawing takes the pointer, not only its strokes.

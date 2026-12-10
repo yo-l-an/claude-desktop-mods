@@ -1,23 +1,37 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, McpToolResult, Register, Timer } from 'claude-code'
+import type { EngineInterface, McpToolResult, Register, RenderChildren, Timer } from 'claude-code'
 
-import type { PlanUsage, UsageSource, UsageWindow } from '../types'
+import type { History, OpenedDetails, PlanUsage, UsageSource, UsageWindow } from '../types'
+import { BAR_HEIGHT, BAR_WIDTH, contextBarSvg } from './bar'
+import { padded } from './card'
+import type { Line } from './card'
+import { contextFrom, contextLevel, formatTokens } from './context'
 import { formatOutcome } from './format'
 import { GRAPH_HEIGHT, GRAPH_WIDTH, graphSvg } from './graph'
 import { historyFrom, record } from './history'
 import { layout } from './layout'
+import { CARD_EDGE_CELLS, CONTEXT_CELLS, contextLines, contextView, terminalCardCells, usageLines } from './popovers'
+import type { ContextView } from './popovers'
 import { project } from './projection'
 import { RING_SIZE, SPINNER_SIZE, ringGlyph, ringSvg, spinnerSvg } from './ring'
 import { THEME_KEYS } from './tokens'
-import { windowsFromCard, windowsFromRateLimits } from './usage'
+import type { Level } from './tokens'
+import { planFrom, sharedPlan, windowsFromCard, windowsFromRateLimits } from './usage'
 import { wordsFor } from './words'
 
 const plan = atom({ plugin: 'usage-glance', key: 'plan' } as const, null)
 const now = atom({ plugin: 'usage-glance', key: 'now' } as const, 0)
 const isSpinning = atom({ plugin: 'usage-glance', key: 'isSpinning' } as const, false)
 const history = atom({ plugin: 'usage-glance', key: 'history' } as const, {})
-// The readings outlive the session, so every session's popover draws the same curve.
+const context = atom({ plugin: 'usage-glance', key: 'context' } as const, null)
+const opened = atom({ plugin: 'usage-glance', key: 'opened' } as const, null)
+// The readings outlive the session, so every session's popover draws the same
+// curve, and every instance on the machine adds to them: one history, and the
+// latest reading any of them took.
 const HISTORY_KEY = 'history'
+const LATEST_KEY = 'latest'
+// Tries at a versioned write before giving way to the other instances' writes.
+const WRITE_TRIES = 5
 // The popover is at least this wide, in cells, to hold the graph.
 const POPOVER_MIN_CELLS = 18
 
@@ -31,6 +45,12 @@ const ON_DEMAND_MS = 1_500
 const SPINNER_LINGER_MS = 600
 
 const SESSIONS_SERVER = 'ccd_session_mgmt'
+
+// Cells between two limits, and the spinner's own width, to set it after the last limit.
+const BETWEEN_CELLS = 3
+const SPINNER_CELLS = { desktop: 2, terminal: 1 } as const
+// How wide the desktop's small text draws against the cells the band is measured in.
+const DESKTOP_TEXT_SCALE = 0.8
 
 let ticks = 0
 let isStarted = false
@@ -56,14 +76,44 @@ async function readWindows($: EngineInterface): Promise<{ windows: UsageWindow[]
   return { windows: windowsFromRateLimits(rateLimits), source: 'engine' }
 }
 
-// Reads the limits unless the last reading is younger than `maxAgeMs` or a read is under way.
-// Only a read the person asked for, by clicking the band, shows the spinner.
+// Adds this reading to the history every instance keeps: a versioned write,
+// tried again on top of another instance's write that came first.
+async function saveHistory($: EngineInterface, windows: UsageWindow[], at: number, source: UsageSource): Promise<History> {
+  for (let tries = 0; tries < WRITE_TRIES; tries += 1) {
+    const { value, version } = await $.store.get(HISTORY_KEY, { isVersioned: true })
+    const recorded = record(historyFrom(value), windows, at, source)
+    const { isSet } = await $.store.set(HISTORY_KEY, recorded, { ifVersion: version })
+    if (isSet) return recorded
+  }
+
+  return historyFrom(await $.store.get(HISTORY_KEY))
+}
+
+// Shows a reading, with the history as the store holds it now.
+async function show($: EngineInterface, reading: PlanUsage, at: number): Promise<void> {
+  const stored = historyFrom(await $.store.get(HISTORY_KEY))
+  await update($, history, () => stored)
+  await update($, plan, () => reading)
+  await update($, now, () => at)
+}
+
+// Reads the limits unless the latest reading, this instance's or another's, is
+// younger than `maxAgeMs`, or a read is under way. Only a read the person asked
+// for, by clicking the band, shows the spinner.
 async function refresh($: EngineInterface, maxAgeMs: number, isAsked = false): Promise<void> {
   if (isReading) return
 
   const at = await $.clock.now()
+  const stored = planFrom(await $.store.get(LATEST_KEY))
   const last = await read($, plan)
-  if (last !== null && at - last.fetchedAt < maxAgeMs) return
+  const newest = [last, stored].reduce<PlanUsage | undefined>(
+    (best, reading) => (reading && (!best || reading.fetchedAt > best.fetchedAt) ? reading : best),
+    undefined,
+  )
+  if (newest && at - newest.fetchedAt < maxAgeMs) {
+    if (newest !== last) await show($, newest, at)
+    return
+  }
 
   isReading = true
   if (isAsked) {
@@ -72,19 +122,28 @@ async function refresh($: EngineInterface, maxAgeMs: number, isAsked = false): P
   }
   try {
     const { windows, source } = await readWindows($)
-    const next: PlanUsage = { windows, fetchedAt: at }
-    // Merged with what other sessions stored since: they all add to one history.
-    const recorded = record(historyFrom(await $.store.get(HISTORY_KEY)), windows, at, source)
+    const reading = sharedPlan({ windows, fetchedAt: at, source }, stored)
+    const recorded = await saveHistory($, windows, at, source)
 
-    await $.store.set(HISTORY_KEY, recorded)
+    if (reading.source === source) await $.store.set(LATEST_KEY, reading)
     await update($, history, () => recorded)
-    await update($, plan, () => next)
+    await update($, plan, () => reading)
     await update($, now, () => at)
   } catch (error) {
     $.ui.log(`usage-glance: could not read the plan's usage (${String(error)})`)
   } finally {
     isReading = false
     if (isAsked) hideSpinner = $.clock.after(SPINNER_LINGER_MS, () => void update($, isSpinning, () => false))
+  }
+}
+
+// The session's context window, broken down as /context does, estimated locally.
+async function readContext($: EngineInterface): Promise<void> {
+  try {
+    const usage = await $.session.usage({ breakdown: 'summary' })
+    await update($, context, () => contextFrom(usage.context))
+  } catch (error) {
+    $.ui.log(`usage-glance: could not read the context window (${String(error)})`)
   }
 }
 
@@ -96,12 +155,13 @@ async function start($: EngineInterface): Promise<void> {
 
   isStarted = true
   $.clock.every(TICK_MS, () => tick($))
-  await refresh($, 0)
+  await Promise.all([refresh($, AFTER_TURN_MS), readContext($)])
 }
 
 async function tick($: EngineInterface): Promise<void> {
   ticks += 1
-  if (ticks % REFRESH_EVERY_TICKS === 0) return refresh($, 0)
+  // Every few minutes, unless another instance read the limits since.
+  if (ticks % REFRESH_EVERY_TICKS === 0) return refresh($, (REFRESH_EVERY_TICKS - 0.5) * TICK_MS)
 
   const at = await $.clock.now()
   await update($, now, () => at)
@@ -120,7 +180,7 @@ export const register: Register = (on, options) => {
   // After each turn, and when a window moves a whole point.
   on('session.measure', async ($, e, next) => {
     const measured = await next(e)
-    await refresh($, AFTER_TURN_MS)
+    await Promise.all([refresh($, AFTER_TURN_MS), readContext($)])
 
     return measured
   })
@@ -128,7 +188,7 @@ export const register: Register = (on, options) => {
   // A surface joining the session, as when it is shown again.
   on('session.attach', async ($, e, next) => {
     const attached = await next(e)
-    await refresh($, ON_DEMAND_MS)
+    await Promise.all([refresh($, ON_DEMAND_MS), readContext($)])
 
     return attached
   })
@@ -136,112 +196,287 @@ export const register: Register = (on, options) => {
   // A click on the band takes its focus ring. A failed read never holds the focus back.
   on('ui.focus', { component: 'AbovePrompt' }, async ($, e, next) => {
     const focused = await next(e)
-    await refresh($, ON_DEMAND_MS, true)
+    await Promise.all([refresh($, ON_DEMAND_MS, true), readContext($)])
 
     return focused
   }).catch(($, e, next) => next(e))
+
+  // Sending a prompt puts away the details the terminal opened.
+  on('prompt.submit', async ($, e, next) => {
+    if ((await read($, opened)) !== null) await update($, opened, () => null)
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  // A compaction empties the window.
+  on('session.compact', async ($, e, next) => {
+    const compacted = await next(e)
+    await readContext($)
+
+    return compacted
+  })
 
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (!isStarted) $.clock.after(0, () => void start($))
     const current = await read($, plan)
     if (e.props.hasSurvey || current === null || current.windows.length === 0) return next(e)
 
+    const isTerminal = e.surface === 'terminal'
+    const cardCells = terminalCardCells(e.props.bodyColumns)
+
     const at = Math.max(await read($, now), current.fetchedAt)
     const spinning = await read($, isSpinning)
-    const items = layout(current.windows, at, words, e.props.bodyColumns)
+    const openedDetails = isTerminal ? await read($, opened) : null
     const readings = await read($, history)
+    const window = await read($, context)
     const elements = $.ui.resolve(e)
-    const { Box, Text } = elements
+    const { Box, Text, Button } = elements
+    const { items, isContextShown } = layout(current.windows, at, words, e.props.bodyColumns, {
+      ...(window?.percent !== undefined && { contextPercent: window.percent }),
+      textScale: isTerminal ? 1 : DESKTOP_TEXT_SCALE,
+    })
     // The terminal's table carries an Svg too, drawn as a raster: a glyph reads better there.
-    const Svg = e.surface !== 'terminal' && 'Svg' in elements ? elements.Svg : undefined
+    const Svg = !isTerminal && 'Svg' in elements ? elements.Svg : undefined
 
-    return (
-      <Box width="100%" flexDirection="row" flexWrap="nowrap" alignItems="center" columnGap={3} overflow="hidden">
-        {items.map(item => {
-          const lines = [
-            { key: 'usage', label: words.usage, value: `${item.percent}%` },
-            { key: 'reset', label: words.reset, value: item.reset },
-          ]
-          const window = current.windows.find(candidate => candidate.kind === item.kind)
-          const projection = window && project(window, readings[item.kind], at)
+    const ring = (percent: number, level: Level, alt: string) =>
+      Svg ? (
+        <Svg source={ringSvg(percent, level)} alt={alt} width={RING_SIZE} height={RING_SIZE} />
+      ) : (
+        <Text color={THEME_KEYS[level]}>{ringGlyph(percent)}</Text>
+      )
 
-          return (
-            // Keyed: hovering anywhere on the limit opens its popover.
-            <Box key={item.kind} flexDirection="row" flexWrap="nowrap" alignItems="center" columnGap={1} flexShrink={0}>
-              {Svg ? (
-                <Svg
-                  source={ringSvg(item.percent, item.level)}
-                  alt={`${item.label} · ${words.usage} ${item.percent}%`}
-                  width={RING_SIZE}
-                  height={RING_SIZE}
-                />
-              ) : (
-                <Text color={THEME_KEYS[item.level]}>{ringGlyph(item.percent)}</Text>
-              )}
-              {item.isLabelShown && (
-                <Text size="footnote" dimColor>
-                  {item.label}
-                </Text>
-              )}
-              <Text size="footnote" dimColor tabular>
-                {item.percent}%
+    const lineOf = (line: Line, key: string, width?: number) => (
+      <Text key={key} size="footnote">
+        {(width === undefined ? line : padded(line, width)).map((span, i) => (
+          <Text key={String(i)} {...(span.color && { color: span.color })} {...(span.isDim && { dimColor: true })}>
+            {span.text}
+          </Text>
+        ))}
+      </Text>
+    )
+
+    // On the terminal, the details of the limit clicked, bordered, in the band
+    // above its line: the terminal neither reports a hover nor paints a card past
+    // the band. The desktop shows it while the limit is hovered, placed its own way.
+    // The lines are laid out for `cells`, the width the terminal has for a card.
+    const card = (lines: Line[], side: 'left' | 'right', cells: number) => {
+      return isTerminal ? (
+        <Box
+          key="details"
+          alignSelf={side === 'left' ? 'flex-start' : 'flex-end'}
+          width={cells + CARD_EDGE_CELLS}
+          flexDirection="column"
+          borderStyle="round"
+          borderDimColor
+          paddingX={1}
+        >
+          {lines.map((line, i) => lineOf(line, String(i), cells))}
+        </Box>
+      ) : (
+        <Box position="absolute" top={0} {...{ [side]: 0 }} width={cells} flexDirection="column" display="none" hover={{ display: 'flex' }}>
+          {lines.map((line, i) => lineOf(line, String(i)))}
+        </Box>
+      )
+    }
+
+    const usagePopover = (item: (typeof items)[number]) => {
+      const usage = current.windows.find(candidate => candidate.kind === item.kind)
+      // From the reading's own time: that is where its usage stands.
+      const projection = usage && project(usage, readings[item.kind], current.fetchedAt)
+      if (isTerminal) return card(usageLines(item, projection, words, cardCells), 'left', cardCells)
+      if (!Svg) return null
+
+      const lines = [
+        { key: 'usage', label: words.usage, value: `${item.percent}%` },
+        { key: 'reset', label: words.reset, value: item.reset },
+      ]
+      return (
+        <Box
+          position="absolute"
+          top={0}
+          left={0}
+          width={Math.max(POPOVER_MIN_CELLS, ...lines.map(line => line.label.length + line.value.length + 2))}
+          flexDirection="column"
+          display="none"
+          hover={{ display: 'flex' }}
+        >
+          <Text size="caption">{item.label}</Text>
+          {lines.map(line => (
+            <Box key={line.key} flexDirection="row" columnGap={1}>
+              <Text size="footnote" dimColor>
+                {line.label}
               </Text>
-              <Text size="footnote" dimColor tabular>
-                {item.detail}
+              <Text size="footnote" tabular>
+                {line.value}
               </Text>
-              <Box
-                position="absolute"
-                top={0}
-                left={0}
-                width={Math.max(POPOVER_MIN_CELLS, ...lines.map(line => line.label.length + line.value.length + 2))}
-                flexDirection="column"
-                display="none"
-                hover={{ display: 'flex' }}
-              >
-                <Text size="caption">
-                  {item.label}
-                </Text>
-                {lines.map(line => (
-                  <Box key={line.key} flexDirection="row" columnGap={1}>
-                    <Text size="footnote" dimColor>
-                      {line.label}
-                    </Text>
-                    <Text size="footnote" tabular>
-                      {line.value}
-                    </Text>
-                  </Box>
-                ))}
-                {projection && (
-                  <Box flexDirection="column" marginTop={1}>
-                    {Svg && (
-                      // Interactive when there is a ghost: the drawing's own hover lights it.
-                      <Svg
-                        source={graphSvg(projection, words.previous[item.kind])}
-                        alt={words.graphAlt}
-                        width={GRAPH_WIDTH}
-                        height={GRAPH_HEIGHT}
-                        {...(projection.previous && { isInteractive: true })}
-                      />
-                    )}
-                    <Text size="footnote" dimColor>
-                      {formatOutcome(item.kind, projection, words)}
-                    </Text>
-                  </Box>
-                )}
-              </Box>
             </Box>
-          )
-        })}
-        {spinning && (
-          // Out of the flow at the right edge, so it never pushes the line into a wrap.
-          <Box key="spinner" position="absolute" top={0} bottom={0} right={0} alignItems="center" justifyContent="center">
-            {Svg ? (
-              <Svg source={spinnerSvg()} alt={words.refreshing} width={SPINNER_SIZE} height={SPINNER_SIZE} />
-            ) : (
-              <Text dimColor>⟳</Text>
+          ))}
+          {projection && (
+            <Box flexDirection="column" marginTop={1}>
+              {(
+                // Interactive when there is a ghost: the drawing's own hover lights it.
+                <Svg
+                  source={graphSvg(projection, words.previous[item.kind])}
+                  alt={words.graphAlt}
+                  width={GRAPH_WIDTH}
+                  height={GRAPH_HEIGHT}
+                  {...(projection.previous && { isInteractive: true })}
+                />
+              )}
+              <Text size="footnote" dimColor>
+                {formatOutcome(item.kind, projection, words)}
+              </Text>
+            </Box>
+          )}
+        </Box>
+      )
+    }
+
+    // Read top down: how much is used, a bar of its parts and where it compacts, then the heaviest parts.
+    const contextPopover = (view: ContextView) => {
+      if (isTerminal || !Svg) return card(contextLines(view, cardCells), 'right', isTerminal ? cardCells : CONTEXT_CELLS)
+
+      return (
+        <Box position="absolute" top={0} right={0} width={CONTEXT_CELLS} flexDirection="column" display="none" hover={{ display: 'flex' }}>
+          <Box flexDirection="row" justifyContent="space-between">
+            <Text size="caption">{view.title}</Text>
+            {view.model && (
+              <Text size="footnote" dimColor>
+                {view.model}
+              </Text>
             )}
           </Box>
-        )}
+          <Box flexDirection="row" columnGap={1}>
+            <Text size="footnote" tabular>
+              {view.used}
+            </Text>
+            <Text size="footnote" dimColor tabular>
+              {view.of}
+            </Text>
+          </Box>
+          {view.bar.length > 0 && (
+            <Box marginTop={1}>
+              <Svg source={contextBarSvg(view.bar)} alt={view.title} width={BAR_WIDTH} height={BAR_HEIGHT} />
+            </Box>
+          )}
+          <Text size="footnote" dimColor>
+            {view.compact}
+          </Text>
+          {view.rows.length > 0 && (
+            <Box flexDirection="column" marginTop={1}>
+              {view.rows.map(row => (
+                <Box key={row.key} flexDirection="row" justifyContent="space-between" columnGap={2}>
+                  <Box flexDirection="row" columnGap={1}>
+                    <Text size="footnote" color={row.color}>
+                      ●
+                    </Text>
+                    <Text size="footnote" dimColor>
+                      {row.name}
+                    </Text>
+                  </Box>
+                  <Text size="footnote" tabular>
+                    {formatTokens(row.tokens)}
+                  </Text>
+                </Box>
+              ))}
+            </Box>
+          )}
+        </Box>
+      )
+    }
+
+    const isContextOn = isContextShown && window?.percent !== undefined
+    // On the terminal a click opens a limit's details and a second one puts them away.
+    const toggle = (kind: OpenedDetails) => () => void update($, opened, was => (was === kind ? null : kind))
+    // Clickable on the terminal; on the desktop, a hover scope that shows its card.
+    const target = (kind: OpenedDetails, children: RenderChildren[], popover: RenderChildren) =>
+      isTerminal ? (
+        <Button key={kind} plain label={kind === 'context' ? words.context : (items.find(item => item.kind === kind)?.label ?? kind)} onPress={toggle(kind)}>
+          {children}
+        </Button>
+      ) : (
+        <Box key={kind} flexDirection="row" flexWrap="nowrap" alignItems="center" columnGap={1} flexShrink={0}>
+          {children}
+          {popover}
+        </Box>
+      )
+    const gap = (key: string) => (isTerminal ? <Text key={key}> </Text> : null)
+
+    const shownItem = items.find(item => item.kind === openedDetails)
+    const details = shownItem
+      ? usagePopover(shownItem)
+      : openedDetails === 'context' && isContextOn && window
+        ? contextPopover(contextView(window, words))
+        : null
+
+    const line = (
+      <Box key="line" width="100%" flexDirection="row" flexWrap="nowrap" alignItems="center" justifyContent="space-between" overflow="hidden">
+        <Box flexDirection="row" flexWrap="nowrap" alignItems="center" columnGap={BETWEEN_CELLS} flexShrink={1}>
+          {items.map(item =>
+            // Hovering anywhere on the limit, or clicking it on the terminal, opens its details.
+            target(
+              item.kind,
+              [
+                ring(item.percent, item.level, `${item.label} · ${words.usage} ${item.percent}%`),
+                gap('a'),
+                item.isLabelShown && (
+                  <Text key="label" size="footnote" dimColor>
+                    {item.label}
+                  </Text>
+                ),
+                item.isLabelShown && gap('b'),
+                <Text key="percent" size="footnote" dimColor tabular>
+                  {item.percent}%
+                </Text>,
+                gap('c'),
+                <Text key="detail" size="footnote" dimColor tabular>
+                  {item.detail}
+                </Text>,
+              ],
+              isTerminal ? null : usagePopover(item),
+            ),
+          )}
+          {spinning && (
+            // Out of the flow, one gap after the last limit: it never moves or wraps the line.
+            <Box
+              key="spinner"
+              position="absolute"
+              top={0}
+              bottom={0}
+              right={-(BETWEEN_CELLS + SPINNER_CELLS[isTerminal ? 'terminal' : 'desktop'])}
+              width={SPINNER_CELLS[isTerminal ? 'terminal' : 'desktop']}
+              alignItems="center"
+            >
+              {Svg ? (
+                <Svg source={spinnerSvg()} alt={words.refreshing} width={SPINNER_SIZE} height={SPINNER_SIZE} />
+              ) : (
+                <Text dimColor>⟳</Text>
+              )}
+            </Box>
+          )}
+        </Box>
+        {isContextOn &&
+          window &&
+          window.percent !== undefined &&
+          target(
+            'context',
+            [
+              ring(window.percent, contextLevel(window), `${words.context} · ${words.usage} ${window.percent}%`),
+              gap('a'),
+              <Text key="percent" size="footnote" dimColor tabular>
+                {window.percent}%
+              </Text>,
+            ],
+            isTerminal ? null : contextPopover(contextView(window, words)),
+          )}
+      </Box>
+    )
+
+    if (!isTerminal || details === null) return line
+
+    return (
+      <Box width="100%" flexDirection="column">
+        {details}
+        {line}
       </Box>
     )
   })

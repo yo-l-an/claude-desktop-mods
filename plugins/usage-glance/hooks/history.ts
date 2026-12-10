@@ -3,11 +3,13 @@ import type { History, Sample, UsageSource, UsageWindow, WindowHistory, WindowKi
 const HOUR_MS = 3_600_000
 export const WINDOW_MS: Record<WindowKind, number> = { session: 5 * HOUR_MS, week: 7 * 24 * HOUR_MS }
 
-// About this many samples per window: closer readings replace the last one.
+// About this many samples per window: a reading closer than that to the one two
+// before it takes the place of the one between.
 const SAMPLES_PER_WINDOW = 200
-// A reset time can drift a little between readings of one window.
-const SAME_RESET_MS = 60_000
-// Usage never falls within a window: a fall of more than this is a reset, early or not.
+// How far one window's reset time can drift between readings. A new window's
+// reset is later than the last one's by more than that.
+export const SAME_RESET_MS = 15 * 60_000
+// Usage never falls within a window: a fall of more than this is a full reset.
 const FALL_POINTS = 5
 
 const isSample = (value: unknown): value is Sample =>
@@ -16,13 +18,20 @@ const isSample = (value: unknown): value is Sample =>
   typeof (value as Sample).at === 'number' &&
   typeof (value as Sample).percent === 'number'
 
+const isTime = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
+
 const readingsFrom = (value: unknown): WindowReadings | undefined => {
   if (typeof value !== 'object' || value === null) return undefined
 
-  const { resetsAt, samples } = value as WindowReadings
-  if (typeof resetsAt !== 'number' || !Array.isArray(samples)) return undefined
+  const { resetsAt, samples, startsAt, endsAt } = value as WindowReadings
+  if (!isTime(resetsAt) || !Array.isArray(samples)) return undefined
 
-  return { resetsAt, samples: samples.filter(isSample) }
+  return {
+    resetsAt,
+    samples: samples.filter(isSample).sort((a, b) => a.at - b.at),
+    ...(isTime(startsAt) && { startsAt }),
+    ...(isTime(endsAt) && { endsAt }),
+  }
 }
 
 const isSource = (value: unknown): value is UsageSource => value === 'card' || value === 'engine'
@@ -49,18 +58,42 @@ export const historyFrom = (value: unknown): History => {
   return { ...(session && { session }), ...(week && { week }) }
 }
 
-// The window ended once its reset has passed, or when usage fell: an early reset.
-const hasEnded = (history: WindowHistory, sample: Sample): boolean => {
-  const last = history.samples.at(-1)
+// Where the window began: a whole window before its reset, or where a full reset began it.
+export const startOf = (kind: WindowKind, readings: WindowReadings): number =>
+  Math.max(readings.resetsAt - WINDOW_MS[kind], readings.startsAt ?? -Infinity)
 
-  return sample.at >= history.resetsAt - SAME_RESET_MS || (last !== undefined && sample.percent < last.percent - FALL_POINTS)
+// The sample put in its place by time, as several instances add theirs in any
+// order. One within a window's 200th of the sample two before it takes the place
+// of the one between, so readings keep that far apart and the latest is kept.
+const withInserted = (samples: readonly Sample[], sample: Sample, kind: WindowKind): Sample[] => {
+  const gap = WINDOW_MS[kind] / SAMPLES_PER_WINDOW
+  const sorted = [...samples.filter(kept => kept.at !== sample.at), sample].sort((a, b) => a.at - b.at)
+
+  return sorted.reduce<Sample[]>((kept, next) => {
+    const spaced = kept.length >= 2 && next.at - kept[kept.length - 2]!.at < gap ? kept.slice(0, -1) : kept
+    return [...spaced, next]
+  }, [])
 }
 
-// A new window, keeping the one that ended as the previous.
-const renewed = (history: WindowHistory, resetsAt: number, sample: Sample): WindowHistory => {
-  const ended = history.samples.length > 0 ? { resetsAt: history.resetsAt, samples: history.samples } : history.previous
+// A new window, keeping the one that ended as the previous, cut where it ended.
+const renewed = (history: WindowHistory, resetsAt: number, sample: Sample, endedAt: number, startsAt?: number): WindowHistory => {
+  const ended: WindowReadings | undefined =
+    history.samples.length > 0
+      ? {
+          resetsAt: history.resetsAt,
+          samples: history.samples,
+          ...(history.startsAt !== undefined && { startsAt: history.startsAt }),
+          ...(endedAt < history.resetsAt && { endsAt: endedAt }),
+        }
+      : history.previous
 
-  return { resetsAt, source: history.source, samples: [sample], ...(ended && { previous: ended }) }
+  return {
+    resetsAt,
+    source: history.source,
+    samples: [sample],
+    ...(startsAt !== undefined && { startsAt }),
+    ...(ended && { previous: ended }),
+  }
 }
 
 const withSample = (
@@ -72,13 +105,18 @@ const withSample = (
 ): WindowHistory => {
   // The card wins over the engine: its readings start the history over.
   if (history === undefined || history.source !== source) return { resetsAt, source, samples: [sample] }
-  if (hasEnded(history, sample)) return renewed(history, resetsAt, sample)
 
-  const last = history.samples.at(-1)
-  const isClose = last !== undefined && sample.at - last.at < WINDOW_MS[kind] / SAMPLES_PER_WINDOW
-  const kept = isClose ? history.samples.slice(0, -1) : history.samples
+  const before = history.samples.filter(kept => kept.at < sample.at).at(-1)
+  // A full reset: usage fell, so a new window began between the two readings.
+  if (before !== undefined && sample.percent < before.percent - FALL_POINTS) {
+    return renewed(history, resetsAt, sample, Math.min(sample.at, history.resetsAt), Math.max(resetsAt - WINDOW_MS[kind], before.at))
+  }
+  // The window ended and a later one began.
+  if (resetsAt > history.resetsAt + SAME_RESET_MS) return renewed(history, resetsAt, sample, history.resetsAt)
+  // Read after the window ended, yet still of it: a stale reading, of no window now.
+  if (sample.at > history.resetsAt + SAME_RESET_MS) return history
 
-  return { ...history, resetsAt, samples: [...kept, sample] }
+  return { ...history, resetsAt, samples: withInserted(history.samples, sample, kind) }
 }
 
 // Adds a reading of each started window. The engine's readings are left out of a
