@@ -1,4 +1,4 @@
-import type { SessionContextUsage } from 'claude-code'
+import type { AgentInfo, SessionContextUsage } from 'claude-code'
 
 import type { ContextPart, ContextReading } from '../types'
 import { levelOf } from './tokens'
@@ -8,6 +8,35 @@ import type { Words } from './words'
 // What the engine tells of the window, kept as plain values for the band's state.
 // The breakdown's figures win, as the app's own context panel shows them: they
 // measure against the compaction window, which may be smaller than the model's.
+// A model id as a person reads it: `claude-opus-5-5` is Opus 5.5.
+export const modelLabelOf = (id: string): string => {
+  const match = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:$|-)/.exec(id)
+  if (!match) return id
+
+  const [, family = '', major, minor] = match
+  return `${family.charAt(0).toUpperCase()}${family.slice(1)} ${minor ? `${major}.${minor}` : major}`
+}
+
+// An agent's window, from what the engine keeps of each agent: its tokens and
+// its model's window, without a breakdown. Undefined before its model is known.
+export const agentContextOf = (agent: AgentInfo): ContextReading | undefined => {
+  const window = agent.contextWindowSize
+  if (window === undefined || window <= 0) return undefined
+
+  const tokens = agent.tokenCount
+  return {
+    tokens,
+    window,
+    percent: Math.round((tokens / window) * 100),
+    ...(agent.model && { model: modelLabelOf(agent.model) }),
+    parts: [
+      { id: 'messages', name: 'Messages', tokens, color: '', kind: 'used' },
+      { id: 'free', name: 'Free space', tokens: Math.max(0, window - tokens), color: '', kind: 'free' },
+    ],
+    agent: agent.name ?? agent.description,
+  }
+}
+
 export const contextFrom = (usage: SessionContextUsage): ContextReading => {
   const { breakdown } = usage
   const parts: ContextPart[] = (breakdown?.categories ?? [])

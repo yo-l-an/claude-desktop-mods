@@ -10,6 +10,8 @@ import { historyFrom, record } from './history'
 import { contextLines, contextView, terminalCardCells, usageLines } from './popovers'
 import { sparkRuns } from './spark'
 import { planFrom, sharedPlan } from './usage'
+import { accountKeyOf, weekHourOf } from './account'
+import { agentContextOf, modelLabelOf } from './context'
 import { project } from './projection'
 import { layout } from './layout'
 import { levelOf } from './tokens'
@@ -761,5 +763,92 @@ test('on the terminal, a click on a limit opens its details above the line, and 
   expect(await ui.find({ type: 'Text', text: /Usage/ })).toBeDefined()
   await ui.press({ key: 'session' })
   expect(await ui.find({ type: 'Text', text: /Usage/ })).toBeUndefined()
+  await ui.unmount()
+})
+
+// Accounts and agents
+
+test('each account keeps its own readings: by its id, else by the hour its week renews', () => {
+  // Arrange: two accounts whose weeks renew at different hours.
+  const week = (resetsAt: string) => [{ kind: 'week' as const, percentUsed: 10, resetsAt }]
+  const mine = week('2026-11-20T20:59:59.782Z')
+
+  // Act + Assert
+  expect(accountKeyOf(undefined, mine)).toBe(`w${weekHourOf(Date.parse('2026-11-20T21:00:00Z'))}`)
+  expect(accountKeyOf(undefined, week('2026-11-27T21:00:01.000Z'))).toBe(accountKeyOf(undefined, mine))
+  expect(accountKeyOf(undefined, week('2026-11-22T09:00:00.000Z'))).not.toBe(accountKeyOf(undefined, mine))
+  expect(accountKeyOf('account-1', mine)).not.toBe(accountKeyOf('account-2', mine))
+  expect(accountKeyOf(undefined, sessionAt(10))).toBeUndefined()
+})
+
+test('the history is kept under the account, taking over the one stored before', async ($, on) => {
+  // Arrange: a history of this account's week, stored before readings were per account.
+  const legacy = { week: { resetsAt: Date.parse(WEEK_RESET), source: 'card', samples: [{ at: NOW - HOUR, percent: 50 }] } }
+  // A store in memory, kept here to read back what the mod wrote.
+  const store = new Map<string, { value: unknown; version: number }>([['history', { value: legacy, version: 1 }]])
+  on('store.get', (_, e) => {
+    const held = store.get(e.key)
+    return e.isVersioned ? ({ value: held?.value, version: held?.version ?? 0 } as never) : { value: held?.value }
+  })
+  on('store.set', (_, e) => {
+    const version = store.get(e.key)?.version ?? 0
+    if (e.ifVersion !== undefined && e.ifVersion !== version) return { value: { isSet: false, version } }
+    store.set(e.key, { value: e.value, version: version + 1 })
+    return { value: { isSet: true, version: version + 1 } }
+  })
+  on('store.delete', (_, e) => ({ value: { isDeleted: store.delete(e.key), version: 0 } }))
+  on('store.keys', () => ({ value: [...store.keys()] }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('clock.now', () => ({ value: NOW }))
+  on('clock.every', () => ({ value: undefined }))
+  on('session.identity', () => ({ value: { deny: 'refused' } }))
+  on('mcp.call', () => card('ok', [{ label: 'Weekly · all models', percentUsed: 53, resetsAt: WEEK_RESET }]))
+  on('session.usage', () => engineReading)
+
+  // Act
+  await $.session.start({ cwd: '/', surface: 'desktop', isInteractive: true })
+  const key = `history:${accountKeyOf(undefined, [{ kind: 'week', percentUsed: 53, resetsAt: WEEK_RESET }])}`
+
+  // Assert
+  expect(historyFrom(store.get(key)?.value).week?.samples.map(sample => sample.percent)).toEqual([50, 53])
+  expect([...store.keys()].sort()).toEqual([key, key.replace('history:', 'latest:')])
+})
+
+test("an agent's window is its tokens over its model's window", () => {
+  // Act
+  const reading = agentContextOf({ id: 'a1', name: 'explorer', description: 'Find the bug', tokenCount: 50_000, contextWindowSize: 200_000, model: 'claude-sonnet-5-5' } as never)
+
+  // Assert
+  expect(reading).toMatchObject({ tokens: 50_000, window: 200_000, percent: 25, model: 'Sonnet 5.5', agent: 'explorer' })
+  expect(modelLabelOf('claude-opus-5-5-20261001')).toBe('Opus 5.5')
+  expect(agentContextOf({ id: 'a2', description: 'x', tokenCount: 0 } as never)).toBeUndefined()
+})
+
+test("with an agent's transcript in view, the band shows that agent's context", { timeoutMs: 20_000 }, async ($, on) => {
+  // Arrange
+  mock.store(on)
+  const clock = mock.clock(on, { now: NOW })
+  on('mcp.call', () => card('ok', [{ label: '5-hour limit', percentUsed: 60, resetsAt: SESSION_RESET }]))
+  on('session.usage', () => ({ value: { ...engineReading.value, context: engineContext() } }))
+  on('agent.list', () => ({
+    value: [{ id: 'a1', name: 'explorer', description: 'Find the bug', tokenCount: 24_000, contextWindowSize: 200_000, model: 'claude-sonnet-5-5' }] as never,
+  }))
+  const mount = (view: { agentId?: string }) =>
+    $.ui.mount({
+      plugin: 'usage-glance',
+      component: 'AbovePrompt',
+      surface: 'desktop',
+      props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 10, bodyColumns: 120, scroll: { offset: 0, bodyRows: 10 }, view },
+    })
+  const main = await mount({})
+  await clock.advance(0)
+  await main.unmount()
+
+  // Act
+  const ui = await mount({ agentId: 'a1' })
+
+  // Assert: 24k of 200k, where the main conversation is at 45%.
+  expect(await ui.find({ type: 'Text', text: /^12%$/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: 'explorer' })).toBeDefined()
   await ui.unmount()
 })

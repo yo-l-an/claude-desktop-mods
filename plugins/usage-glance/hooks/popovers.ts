@@ -50,7 +50,8 @@ export type ContextView = {
   model?: string
   used: string
   of: string
-  compact: string
+  // Where it compacts; absent for an agent, whose compaction the engine does not tell.
+  compact?: string
   bar: ContextRow[]
   rows: ContextRow[]
 }
@@ -64,20 +65,23 @@ const rowOf = (part: ContextPart, words: Words, index: number): ContextRow => ({
   kind: part.kind,
 })
 
-export const contextView = ({ tokens, window, percent, autoCompactAt, model, parts }: ContextReading, words: Words): ContextView => {
+export const contextView = ({ tokens, window, percent, autoCompactAt, model, parts, agent }: ContextReading, words: Words): ContextView => {
   const bar = legendParts(parts, words).map((part, index) => rowOf(part, words, index))
 
   return {
-    title: words.context,
+    title: agent ?? words.context,
     ...(model && { model }),
     used: formatTokens(tokens ?? 0),
     of: [`/ ${formatTokens(window)}`, percent !== undefined ? `${percent}%` : undefined].filter(Boolean).join(' · '),
-    compact:
-      autoCompactAt === undefined
-        ? words.compactOff
-        : words.compactsAt(formatTokens(autoCompactAt), formatTokens(Math.max(0, autoCompactAt - (tokens ?? 0)))),
+    ...(agent === undefined && {
+      compact:
+        autoCompactAt === undefined
+          ? words.compactOff
+          : words.compactsAt(formatTokens(autoCompactAt), formatTokens(Math.max(0, autoCompactAt - (tokens ?? 0)))),
+    }),
     bar,
-    rows: bar.filter(row => row.kind === 'used'),
+    // An agent's window has one part: the bar says it all.
+    rows: agent === undefined ? bar.filter(row => row.kind === 'used') : [],
   }
 }
 
@@ -100,7 +104,7 @@ export const contextLines = (view: ContextView, cells: number): Line[] => {
     view.bar.map(row => ({ name: row.name, tokens: row.tokens, color: row.themeColor, kind: row.kind })),
     cells,
   ).map(({ part, cells: width }) => ({ text: BAR_GLYPHS[part.kind].repeat(width), color: part.color, isDim: part.kind !== 'used' }))
-  const compact = wrapped(view.compact, cells).map((text): Line => [{ text, isDim: true }])
+  const compact = view.compact === undefined ? [] : wrapped(view.compact, cells).map((text): Line => [{ text, isDim: true }])
   const rows = view.rows.map((row): Line => {
     const count = formatTokens(row.tokens)
     const name = clipped(row.name, cells - count.length - 3)

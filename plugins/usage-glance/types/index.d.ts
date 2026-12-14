@@ -41,7 +41,12 @@ export type ContextReading = {
   model?: string
   // The parts, which add up to `window`.
   parts: ContextPart[]
+  // The agent whose window it is, by name; absent for the main conversation.
+  agent?: string
 }
+
+// The window of the agent whose transcript is in view.
+export type AgentContext = { agentId: string; reading: ContextReading }
 
 declare module 'claude-code' {
   interface PluginState {
@@ -53,6 +58,7 @@ declare module 'claude-code' {
       context: ContextReading | null
       // The limit whose details the terminal shows above the band, opened by a click.
       opened: OpenedDetails | null
+      agentContext: AgentContext | null
     }
   }
 }
